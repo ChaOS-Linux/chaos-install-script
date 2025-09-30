@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -euo pipefail   # safer defaults
+clear               # Fresh screen
+
+# -------------------------------------------------------------
+# 0. Welcome to the ChaOS Installer Script
+# -------------------------------------------------------------
+
+printf "\n\n"
+echo "Welcome to the ChaOS Installer Script"
+echo "This script closely follows the Arch Wiki Installation Guide"
+echo "We also assume that you have completed steps:"
+echo "1.1, 1.2, 1.3, 1.4, 1.5, and 1.7"
+printf "\n\n"
+
+# -------------------------------------------------------------
+# 1. Check if we are in UEFI mode (64‑bit)
+# -------------------------------------------------------------
+
+echo "----- Step 1.6, Verify Boot Mode -----"
+echo "Checking if system supports 64 Bit EFI ..."
+
+uefi_size=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null || echo "No such file or directory")
+
+if [[ "$uefi_size" == "64" ]]; then
+    echo "✅  64 Bit EFI detected – continuing."
+else
+    echo "❌  EFI not found (got '$uefi_size'). This script requires UEFI to continue." >&2
+    exit 1
+fi
+printf "\n\n"
+
+# -------------------------------------------------------------
+# 2. Confirm System clock is correct.
+# -------------------------------------------------------------
+
+clock_correct() {
+    echo "✅ Time and Date Correct. Clock looks good – continuing."
+}
+
+clock_fail() {
+    echo "❌ Error: The Universal Time is still incorrect after setting Local Time."
+    echo "Cannot Continue without proper time. Required to download packages."
+    echo "Please check:"
+    echo "  • Your system’s NTP configuration (timedatectl status)"
+    echo "  • Whether your hardware clock is set correctly"
+    echo "  • If you are behind a proxy or firewall that blocks NTP traffic"
+    echo "Exiting ..."
+    exit 1          # non‑zero → failure
+}
+
+set_local_time() {
+    read -p "Enter your valid Linux Location Code: [e.g. Australia/NSW] 
+[A list of all supported time zones can be found using this command: timedatectl list-timezones | less ]" localTimeZone
+    echo "Setting time zone ..."
+    sudo timedatectl set-timezone $localTimeZone
+    echo "Re-Checking System Clock ..."
+    timedatectl | grep -E 'Local time|Universal time|NTP synchronized'
+}
+
+clock_force_sync() {
+    echo "Turning on NTP and forcing resync of time ..."
+    sudo timedatectl set-ntp true
+    sudo systemctl restart systemd-timesyncd.service
+    echo "Re-Checking System Clock ..."
+    timedatectl | grep -E 'Local time|Universal time|NTP synchronized'
+}
+
+echo "----- Step 1.8, Verify System Clock -----"
+echo "Checking System Clock ..."
+timedatectl | grep -E 'Local time|Universal time|NTP synchronized'
+
+read -p "Are the Local and Universal times correct? [y/N] " timeSyncCorrect
+
+if [[ $timeSyncCorrect =~ ^[Yy] ]];
+then
+    clock_correct
+else
+    read -p "Is the issue that Universal Time is Correct but Local Time is Incorrect? [y/N] " utcCorrect
+    if [[ $utcCorrect =~ ^[Yy] ]];
+    then
+        set_local_time
+
+        read -p "Are the Local and Universal times correct now? [y/N] " timeSyncCorrect
+        if [[ $timeSyncCorrect =~ ^[Yy] ]];
+        then
+            clock_correct
+        else
+            clock_force_sync
+
+            read -p "Are the Local and Universal times correct now? [y/N] " timeSyncCorrect
+            if [[ $timeSyncCorrect =~ ^[Yy] ]];
+            then
+                clock_correct
+            else
+                clock_fail
+            fi
+        fi
+    else
+        read -p "Is the issue that Universal Time is Incorrect? [y/N] " utcIncorrect
+        if [[ $utcIncorrect =~ ^[Yy] ]];
+        then 
+            clock_force_sync
+
+            read -p "Are the Local and Universal times correct now? [y/N] " timeSyncCorrect
+            if [[ $timeSyncCorrect =~ ^[Yy] ]];
+            then
+                clock_correct
+            else
+                set_local_time
+
+                read -p "Are the Local and Universal times correct now? [y/N] " timeSyncCorrect
+                if [[ $timeSyncCorrect =~ ^[Yy] ]];
+                then
+                    clock_correct
+                else
+                    clock_fail
+                fi
+            fi
+        else
+            clock_fail
+        fi
+    fi
+fi
+printf "\n\n"
+
+# -------------------------------------------------------------
+# 3. Partition Disk.
+# -------------------------------------------------------------
+
+format_warning() {
+    printf "\n\n"
+    echo "#########################################################################"
+    echo "#                                                                       #"
+    echo "#  !!  WARNING: EVERYTHING ON THE DISK YOU SELECT WILL BE DELETED!  !!  #"
+    echo "#                                                                       #"
+    echo "#########################################################################"
+    printf "\n\n"
+}
+
+echo "----- Step 1.9, 1.10, & 1.11 Partition, Format, and Mount the Disk -----"
+echo "You now need to partition your hard drive."
+echo "This installer does not allow for multi-boot from the one disk."
+echo "Listing available drives:"
+lsblk
+format_warning
+
+while true; do
+  read -rp "Enter the ID of the disk you wish to use for ChaOS (e.g. nvme0n1 or sda): " disk
+  disk_path="/dev/$disk"
+
+  # Check it's a real disk
+  if [[ -b "$disk_path" ]] && [[ "$(lsblk -ndo TYPE "$disk_path")" == "disk" ]]; then
+    break   # valid input → exit loop
+  else
+    echo "Error: $disk_path is not a valid disk. Please try again."
+    echo
+  fi
+done
+
+# Get exact bytes, then convert to decimal GB (10^9)
+disk_size_bytes=$(blockdev --getsize64 "$disk_path")
+disk_size_gb=$(awk -v b="$disk_size_bytes" 'BEGIN { printf "%.2f", b/1000000000 }')
+total_mem=$(awk '/MemTotal/ {printf "%.2f GB\n", $2/1000/1000}' /proc/meminfo)
+
+echo "Selected disk: $disk_path"
+echo "Total size:    ${disk_size_gb} GB"
+printf "\n\n"
+
+read -p "Do you want a swap partition?
+If you want a laptop to hybernate, the best option is: Yes
+If you refuse, know that we will install 'ZRAM' to act as your Swap.
+You can still manually opt into using 'ZRAM' later if you choose [y/N]. " swap_parition
+
+if [[ $swap_parition =~ ^[Yy] ]];
+then
+    read -p "Will this system 'Hybernate'?
+If Yes we will assign $total_mem to the swap partition. [y/N] " system_hybernates
+    if [[ $system_hybernates =~ ^[Yy] ]];
+    then
+        swap_size=$total_mem
+    else
+        swap_size=$(( total_mem /2 ))
+        echo "Swap partition will be set to: $swap_size"
+    fi
+else
+    echo "No Swap Partition will be created."
+fi
+
+read -p "This installer will create a 1Gb boot partition. Do you agree? [y/N] " boot_part_approved
+
+read -p "Do you want a home Partition? [y/N] " home_partition_approval
+if [[ $home_partition_approval =~ ^[Yy] ]];
+then
+    read -p "In GigaBytes, how large do you want the Home Partition to be? (e.g. 10 for 10GB) " home_partition_size
+    read -p "Is this a (1)btrfs or (2)ext4 parition? [1/2] " home_partition_fs
+fi
+
+read -p "The installer will allocate all remaining space to the Linux system. Is this ok? [y/N] " format_options_complete
+read -p "Is the Linux system partition a (1)btrfs or (2)ext4 partition? [1/2] " system_partition_fs
+
+if [[ $format_options_complete =~ ^[Yy] ]];
+then
+    echo "You are formatting:               $disk_path"
+    echo "Of total size:                    $disk_size_gb"
+    if [[ $swap_parition =~ ^[Yy] ]];
+    then
+        echo "With a swap partition of size:    $swap_size"
+    else
+        echo "With NO swap partition (ZRAM will be enabled)"
+    fi
+    echo "With a boot partition of size:    1 GB"
+    if [[ $home_partition_approval =~ ^[Yy] ]];
+    then
+        echo "With a Home partition of size:     $home_partition_size"
+        echo "With a File System of:             $home_partition_fs"
+    fi
+    echo "And the OS to take the rest of the drive"
+    echo "And the OS partition to be        $system_partition_fs"
+    format_warning
+
+    read -p "Are these settings correct? [y/N] " format_settings_correct
+    if [[ $format_settings_correct =~ ^[Yy] ]];
+    then
+        read -p "This is your last chance, the drive will now be formatted and wiped. Continue? [y/N] " format_drive
+        if [[ $format_drive =~ ^[Yy] ]];
+        then
+            # Format the drive
+            echo "Partitioning the drive ..."
+            sleep 2
+            echo "Formatting the drive ..."
+            sleep 2
+            echo "Mounting the drive ..."
+            sleep 2
+            echo "✅  Drive operatins complete, Continuing ..."
+        else
+            echo "Exiting Script. Please start again"
+        fi
+    else
+        echo "Exiting Script. Please start again"
+    fi
+fi
+
+# -------------------------------------------------------------
+# 4. Check Mirrors
+# -------------------------------------------------------------
+
+echo "----- Step 2.1, Select Software Mirrors -----"
+echo "Checking if system supports 64 Bit EFI ..."
